@@ -535,7 +535,7 @@ def cmd_ready(args):
             t["head"] = head
             own_work(s, t)
         if not refused:
-            refused = review_refusal(s, t, wt, existing=existing)
+            refused = review_refusal(s, t, wt, existing=True) if existing else review_refusal(s, t, wt)
         if not refused and existing and not has_worktree:
             refused = "The worktree is missing. Restore it before handing off the existing pull request."
         if not refused and dv["mode"] == "open_pr" and has_worktree and (existing or not (t.get("start") and in_base(s, t))):

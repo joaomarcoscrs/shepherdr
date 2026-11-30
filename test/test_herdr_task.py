@@ -2599,7 +2599,7 @@ class MergedOnlyWithOwnWork(unittest.TestCase):
                 mock.patch.object(self.commands, "find_proof", lambda *a: None), \
                 mock.patch.object(self.commands, "task_settings", lambda *a: []), \
                 mock.patch.object(self.commands, "ready_turns", lambda *a: {}), \
-                mock.patch.object(self.commands, "pr_open", lambda *a: (_ for _ in ()).throw(AssertionError("a pull request opened"))):
+                mock.patch.object(self.commands, "pr_open", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("a pull request opened"))):
             self.commands.cmd_ready(argparse.Namespace(id="SHEP-1", json=True, folder=None, summary="Done.", details=None,
                                                        proof=None, agents_md=None))
         return self.task["state"], bool(self.task.get("merged"))
@@ -2633,7 +2633,7 @@ class MergedOnlyWithOwnWork(unittest.TestCase):
                 mock.patch.object(self.commands, "ready_turns", lambda *a: {}), \
                 mock.patch.object(self.commands, "merge_policy", lambda *a: "auto"), \
                 mock.patch.object(self.commands, "tell", lambda *a: (_ for _ in ()).throw(AssertionError("asked to merge"))), \
-                mock.patch.object(self.commands, "pr_open", lambda *a: (_ for _ in ()).throw(AssertionError("a pull request opened"))):
+                mock.patch.object(self.commands, "pr_open", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("a pull request opened"))):
             self.commands.cmd_ready(argparse.Namespace(id="SHEP-1", json=True, folder=None, summary=summary, details=details,
                                                        proof=None, agents_md=None))
         return self.task["state"]
