@@ -73,7 +73,9 @@ def queue_pass(s, t, v, report):
     t.pop("merge_queued")
     why = (q.get("reason") or "").strip().rstrip(".")
     head = v.get("headRefOid")
-    if "timed_out" in why.lower().replace(" ", "_") and head and t.get("requeued") != head and not pr_problem(v):
+    ready_head = t["pr"].get("ready_head")
+    if ("timed_out" in why.lower().replace(" ", "_") and head and t.get("requeued") != head
+            and (not ready_head or head == ready_head) and not pr_problem(v)):
         ok, err = queue_merge(t, head)
         if ok:
             t["requeued"], t["merge_queued"] = head, now()

@@ -1495,11 +1495,15 @@ class BackToWork(unittest.TestCase):
             if a[:2] == ("pr", "create"):
                 return False, "", "a pull request for branch \"b\" into branch \"main\" already exists"
             return True, "", ""
-        for mod, name, value in ((github, "gh", fake), (github, "git", lambda *a: (True, "abc", ""))):
+        for mod, name, value in ((github, "gh", fake), (github, "git", self.fake_pr_git)):
             p = self.mock.patch.object(mod, name, value)
             p.start()
             self.addCleanup(p.stop)
         return github, calls
+
+    @staticmethod
+    def fake_pr_git(wt, *args):
+        return True, "" if args[0] == "ls-remote" else "abc", ""
 
     def test_ready_adopts_the_open_pull_request(self):
         github, calls = self.github_has([{"number": 599, "url": "https://github.com/o/r/pull/599", "isCrossRepository": False, "baseRefName": "main", "headRefOid": "abc"}])
@@ -1522,7 +1526,7 @@ class BackToWork(unittest.TestCase):
             if a[:2] == ("pr", "comment"):
                 return True, "https://github.com/o/r/pull/599#issuecomment-4242", ""
             return True, "", ""
-        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", lambda *a: (True, "abc", "")):
+        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", self.fake_pr_git):
             t = self.ready(mode="worktree", worktree="/w", branch="b", pr={"number": 599, "url": "u", "repo": "o/r"})
             for summary in ("Done.", "Done.", "Done.", "Done, and the findings fixed."):
                 github.pr_open(self.store, t, "o/r", summary)
@@ -1546,7 +1550,7 @@ class BackToWork(unittest.TestCase):
             if a[:2] == ("pr", "create"):
                 return True, "https://github.com/o/r/pull/600", ""
             return True, "", ""
-        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", lambda *a: (True, "abc", "")):
+        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", self.fake_pr_git):
             t = self.ready(mode="worktree", worktree="/w", branch="b")
             github.pr_open(self.store, t, "o/r", "Done.")
             calls.append(("pr", "view"))  # (now it's open)
@@ -1575,7 +1579,7 @@ class BackToWork(unittest.TestCase):
                 return True, json.dumps([] if state == "open" else [{"number": 704, "url": "u", "isCrossRepository": False,
                                                                      "baseRefName": "main", "headRefOid": "old"}]), ""
             return True, "", ""
-        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", lambda *a: (True, "abc", "")):
+        with self.mock.patch.object(github, "gh", fake), self.mock.patch.object(github, "git", self.fake_pr_git):
             t = self.ready(mode="worktree", worktree="/w", branch="b")
             with self.assertRaises(self.commands.Fail) as e:
                 github.pr_open(self.store, t, "o/r")
@@ -3119,7 +3123,7 @@ class PrLooks(unittest.TestCase):
         self.store.data["tasks"] = [t]
         opened = {"number": 41, "url": "https://github.com/o/r/pull/41", "repo": "o/r"}
         with unittest.mock.patch.object(self.commands, "github", lambda s: "o/r"), \
-                unittest.mock.patch.object(self.commands, "pr_open", lambda s, t, repo, summary=None: t.setdefault("pr", dict(opened))):
+                unittest.mock.patch.object(self.commands, "pr_open", lambda s, t, repo, summary=None, **kw: t.setdefault("pr", dict(opened))):
             msg = self.commands.finalize(self.store, t)
         self.assertIn("shows Working until its checks pass", msg)
         return t
@@ -6382,6 +6386,12 @@ class ReadyMergeGit(unittest.TestCase):
         tick.queue_pass(self.store, self.task, v, report)
         self.assertEqual(merged, ["abc"])
         self.assertTrue(self.task["attention"].endswith("FAILED_CHECKS."))
+        # A timeout on a different head needs a fresh Ready before any automatic retry.
+        self.task.update(merge_queued=base.now() - 10 * 60000, requeued=None)
+        self.task["pr"]["ready_head"] = "abc"
+        q["reason"] = "CHECKS_TIMED_OUT"
+        tick.queue_pass(self.store, self.task, {**v, "headRefOid": "next"}, report)
+        self.assertEqual(merged, ["abc"])
 
     def test_add_refuses_a_repo_set_to_bare_by_mistake(self):
         """#1052: core.bare = true in a checked-out repo: add says so instead of quietly working in the folder."""
@@ -7367,7 +7377,7 @@ class DeliveryProfiles(unittest.TestCase):
                 return True, "", ""
             return False, "", "not faked"
 
-        def pr_open(s, t, repo, summary=None):
+        def pr_open(s, t, repo, summary=None, *, head=None):
             # opens (once) and "pushes": GitHub's head is the branch's commit now
             st = self.gh_state
             st["pr"] = st["pr"] or 7
@@ -8432,6 +8442,242 @@ class BranchUpdates(unittest.TestCase):
                       "Their ask is its Accept", "whatever the space's Delivery or Accept when ready, which you never change for it",
                       "A conflict, a failing check or a rewritten history waits for the person", "is a normal task they accept as usual"):
             self.assertIn(words, tpl)
+
+
+class ReadyPullRequestBranch(unittest.TestCase):
+    """Real Git delivery with a task worktree and a second clone acting as GitHub's Update branch."""
+    setUp_auto, run_cmd, add, task, git = AutoAccept.setUp, Scheduled.run_cmd, Scheduled.add, Scheduled.task, AutoAccept.git
+    worktree_task = AutoAccept.worktree_task
+
+    def setUp(self):
+        from unittest import mock
+        self.setUp_auto()
+        from herdr_task import github
+        self.mock, self.github = mock, github
+        self.branch, self.pr_branch = "task/1", "task/1"
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.clone = os.path.join(self.tmp, "other-clone")
+        self.git(self.folder, "init", "-q", "--bare", "--initial-branch=main", self.origin)
+        self.git(self.folder, "remote", "add", "origin", self.origin)
+        self.git(self.folder, "push", "-q", "origin", "main")
+        self.wt = self.worktree_task("Fix delivery", 1)
+        self.git(self.folder, "clone", "-q", self.origin, self.clone)
+        self.pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "repo": "o/r"}
+        self.calls = []
+        for mod, name, value in ((github, "gh", self.gh), (github, "github", lambda s: "o/r"),
+                                 (self.commands, "github", lambda s: "o/r")):
+            p = mock.patch.object(mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def gh(self, *args, **kwargs):
+        self.calls.append(args)
+        if args[:2] == ("pr", "list"):
+            return True, "[]", ""
+        if args[:2] == ("pr", "view"):
+            if args[-1] == ".state":
+                return True, "OPEN", ""
+            if args[-1] == ".body":
+                return True, "Existing description", ""
+            return True, json.dumps({"state": "OPEN", "headRefOid": self.remote_head()}), ""
+        if args[:2] == ("pr", "create"):
+            return True, self.pr["url"], ""
+        return False, "", "not faked"
+
+    def configure(self, **changes):
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.find(1).update(changes)
+            s.dirty = True
+
+    def head(self):
+        return self.git(self.wt, "rev-parse", "HEAD")
+
+    def remote_head(self):
+        return self.git(self.origin, "rev-parse", f"refs/heads/{self.pr_branch}")
+
+    def commit(self, folder, name):
+        Path(folder, name).write_text(name)
+        self.git(folder, "add", name)
+        self.git(folder, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", name)
+
+    def ready(self):
+        return self.run_cmd(self.commands.cmd_ready, id="1", summary="Keep the PR up to date.", details=None,
+                            proof=None, agents_md=None)
+
+    def track_pr(self, target=None):
+        pr = dict(self.pr)
+        if target:
+            self.pr_branch = pr["branch"] = target
+        self.git(self.wt, "push", "-q", "origin", f"{self.branch}:refs/heads/{self.pr_branch}")
+        self.git(self.clone, "fetch", "-q", "origin")
+        self.git(self.clone, "checkout", "-q", "-b", self.pr_branch, f"origin/{self.pr_branch}")
+        self.configure(pr=pr)
+
+    def update_branch(self):
+        self.git(self.clone, "checkout", "-q", "main")
+        self.commit(self.clone, "updated-base.txt")
+        self.git(self.clone, "push", "-q", "origin", "main")
+        self.git(self.clone, "checkout", "-q", self.pr_branch)
+        self.git(self.clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "-q", "--no-edit", "main")
+        self.git(self.clone, "push", "-q", "origin", self.pr_branch)
+        return self.remote_head()
+
+    def test_fetched_github_update_is_kept_and_ready_records_its_head(self):
+        self.track_pr()
+        worker = self.head()
+        updated = self.update_branch()
+        self.git(self.wt, "fetch", "-q", "origin")
+        self.assertEqual(self.git(self.wt, "rev-parse", f"origin/{self.branch}"), updated)
+        self.assertEqual(self.head(), worker)
+        self.ready()
+        self.assertEqual(self.remote_head(), updated, "Ready rewound the pull request after the worker fetched")
+        self.assertEqual(self.head(), updated)
+        self.assertEqual((self.task(1)["head"], self.task(1)["pr"]["number"]), (updated, 7))
+
+    def test_new_branch_push_equality_noop_and_local_ahead_push(self):
+        self.git(self.wt, "config", "remote.origin.mirror", "true")
+        with self.mock.patch.object(self.github, "git", wraps=self.github.git) as git_calls:
+            self.ready()
+            self.assertEqual(self.remote_head(), self.head())
+            self.assertEqual(self.git(self.wt, "rev-parse", "--abbrev-ref", "@{upstream}"), f"origin/{self.branch}")
+            git_calls.reset_mock()
+            self.ready()
+            self.assertFalse(any("push" in c.args[1:] for c in git_calls.call_args_list))
+            self.commit(self.wt, "more-work.txt")
+            self.ready()
+            self.assertEqual(self.remote_head(), self.head())
+            pushes = [c.args for c in git_calls.call_args_list if "push" in c.args[1:]]
+            self.assertEqual(len(pushes), 1)
+            self.assertFalse(any(arg.startswith(("--force", "+")) for arg in pushes[0][2:]))
+
+    def test_continued_pr_uses_its_remote_branch_without_a_tracking_fetch(self):
+        self.track_pr("feature")
+        updated = self.update_branch()
+        self.assertNotEqual(self.git(self.wt, "rev-parse", "origin/feature"), updated)
+        self.ready()
+        self.assertEqual(self.head(), updated)
+        self.commit(self.wt, "follow-up.txt")
+        self.ready()
+        self.assertEqual(self.remote_head(), self.head())
+        self.assertEqual(self.git(self.origin, "branch", "--list", self.branch), "")
+        self.assertEqual(self.task(1)["pr"]["branch"], "feature")
+
+    def test_diverged_branches_are_left_intact(self):
+        self.track_pr()
+        self.commit(self.wt, "local.txt")
+        local = self.head()
+        self.commit(self.clone, "remote.txt")
+        self.git(self.clone, "push", "-q", "origin", self.pr_branch)
+        remote = self.remote_head()
+        with self.assertRaisesRegex(self.Fail, "diverged.*Fetch and reconcile"):
+            self.ready()
+        self.assertEqual((self.head(), self.remote_head()), (local, remote))
+        self.assertEqual((self.task(1)["state"], self.task(1)["pr"]), ("running", self.pr))
+
+    def test_remote_that_advances_after_inspection_cannot_be_rewound(self):
+        self.track_pr()
+        self.commit(self.wt, "local.txt")
+        local = self.head()
+        newer = []
+        real_git = self.github.git
+
+        def git(wt, *args):
+            if "push" in args:
+                self.commit(self.clone, "raced.txt")
+                self.git(self.clone, "push", "-q", "origin", self.pr_branch)
+                newer.append(self.remote_head())
+                self.git(self.wt, "fetch", "-q", "origin")
+            return real_git(wt, *args)
+
+        with self.mock.patch.object(self.github, "git", git), self.assertRaises(SystemExit):
+            self.ready()
+        self.assertEqual(len(newer), 1)
+        self.assertEqual((self.head(), self.remote_head()), (local, newer[0]))
+        self.assertEqual(self.task(1)["state"], "running")
+        self.assertIn("non-fast-forward", self.task(1)["attention"])
+
+    def test_behind_worktree_preserves_ignored_files_that_block_the_merge(self):
+        self.track_pr()
+        local, updated = self.head(), self.update_branch()
+        exclude = Path(self.folder, ".git", "info", "exclude")
+        exclude.write_text("updated-base.txt\n")
+        collision = Path(self.wt, "updated-base.txt")
+        collision.write_text("local ignored work")
+        with self.assertRaisesRegex(self.Fail, "Couldn't fast-forward"):
+            self.ready()
+        self.assertEqual(collision.read_text(), "local ignored work")
+        self.assertEqual((self.head(), self.remote_head()), (local, updated))
+
+    def test_behind_worktree_on_another_branch_is_left_alone(self):
+        self.track_pr()
+        local, updated = self.head(), self.update_branch()
+        self.git(self.wt, "checkout", "-q", "-b", "different-branch")
+        with self.assertRaisesRegex(self.Fail, "Check out task/1 in its task worktree"):
+            self.ready()
+        self.assertEqual((self.head(), self.remote_head()), (local, updated))
+        self.assertEqual(self.git(self.wt, "rev-parse", self.branch), local)
+
+    def test_unreadable_remote_refuses_before_push(self):
+        self.track_pr()
+        local = self.head()
+        self.git(self.wt, "remote", "set-url", "--push", "origin", os.path.join(self.tmp, "missing.git"))
+        with self.mock.patch.object(self.github, "git", wraps=self.github.git) as git_calls:
+            with self.assertRaisesRegex(self.Fail, "Couldn't read origin's task/1.*Check remote access"):
+                self.ready()
+        self.assertFalse(any("push" in c.args[1:] for c in git_calls.call_args_list))
+        self.assertEqual((self.head(), self.remote_head()), (local, local))
+
+    def test_local_review_requires_the_reconciled_head_on_every_retry(self):
+        self.track_pr()
+        old, updated = self.head(), self.update_branch()
+        self.git(self.wt, "fetch", "-q", "origin")
+        review = {"result": "report", "at": 2, "head": old}
+        self.configure(review_gate=True, brief_review={"on": True, "rounds": 3}, reviews=[review])
+        for _ in range(2):
+            with self.assertRaisesRegex(self.Fail, f"final commit {updated[:7]}.*isn't reviewed"):
+                self.ready()
+            self.assertEqual((self.task(1)["state"], self.task(1)["head"]), ("running", updated))
+        self.configure(reviews=[review, {**review, "head": updated}])
+        self.assertEqual(self.ready()["state"], "ready")
+        self.assertEqual(self.task(1)["pr"]["ready_head"], updated)
+
+    def test_tracked_pr_handoff_requires_approval_of_the_reconciled_head(self):
+        from herdr_task import delivery
+        self.track_pr()
+        old, updated = self.head(), self.update_branch()
+        self.configure(set={"delivery": "open_pr", "pr_review": "jarbas-local"},
+                       handoff={"pr": 7, "head": old, "verdict": "APPROVED"})
+        approved, asked = {old}, []
+
+        def gate(review, repo, number, head):
+            asked.append(head)
+            return {"verdict": "APPROVED", "url": "review"} if head in approved else {}
+
+        def facts(repo, number):
+            return {"state": "open", "head": self.remote_head(), "assignees": []}
+
+        with self.mock.patch.object(delivery, "pr_facts", facts), self.mock.patch.object(delivery, "gate_verdict", gate):
+            with self.assertRaisesRegex(self.Fail, f"approval of its exact head {updated[:7]}"):
+                self.ready()
+            t = self.task(1)
+            self.assertEqual((t["state"], t["head"], t["handoff"].get("verdict")), ("running", updated, None))
+            approved.add(updated)
+            t = self.ready()
+        self.assertEqual(asked, [updated, updated])
+        self.assertEqual((t["state"], t["handoff"]["head"], t["handoff"]["verdict"]), ("ready", updated, "APPROVED"))
+
+    def test_accept_will_not_merge_a_pr_that_moves_after_ready(self):
+        self.track_pr()
+        updated = self.update_branch()
+        self.ready()
+        self.commit(self.clone, "after-ready.txt")
+        self.git(self.clone, "push", "-q", "origin", self.pr_branch)
+        with self.mock.patch.object(self.commands, "pr_view", lambda t: {"state": "OPEN", "headRefOid": self.remote_head()}):
+            with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+                result = self.commands.merge_now(s, s.find(1))
+        self.assertIn("moved after Ready", result)
+        self.assertEqual(self.task(1)["pr"]["ready_head"], updated)
+        self.assertNotIn(("pr", "merge"), [c[:2] for c in self.calls])
 
 
 class MouseReports(unittest.TestCase):

@@ -151,7 +151,7 @@ def handoff_gate(s, t, dv, wt, summary, blocked=None, *, pushed=()):
     assigned, then its approval read for the exact head it says ready at. Returns why ready is refused (the task stays
     Working, t["handoff"] saying where it stands), or None to hand it off. blocked: the agent's why, handing it off
     though no approval came (its review stopped without one)."""
-    from .github import github, github_unreachable, pr_open
+    from .github import ReadyChanged, github, github_unreachable, pr_open
     h = dict(t.get("handoff") or {})
     previous_head = h.get("head")
     h.update(review=dv["review"], at=now())
@@ -182,9 +182,12 @@ def handoff_gate(s, t, dv, wt, summary, blocked=None, *, pushed=()):
             why = github_unreachable(s) or "this repo isn't on GitHub (or gh isn't signed in here)"
             return None if blocked else f"{ref}'s delivery is Open PR, but Herdr can't open its pull request: {why}.{fix}"
         try:
-            pr = pr_open(s, t, repo, summary)
+            pr = pr_open(s, t, repo, summary, head=head)
+        except ReadyChanged:
+            raise
         except Fail as e:
             return None if blocked else f"{ref}'s delivery is Open PR, but its pull request didn't open: {e}{fix}"
+        h = t["handoff"]  # pr_open lets go of the store lock and reloads the task's fields.
         facts = pr_facts(repo, pr["number"])
     h.update(pr=pr["number"], url=pr.get("url"), repo=repo)
     if not facts:
