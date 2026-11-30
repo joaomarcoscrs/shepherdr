@@ -4,10 +4,13 @@ import home_guard  # noqa: F401  (first: every test on a throwaway home, never t
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "mods", "tasks", "bin")
@@ -3878,22 +3881,37 @@ class Revive(unittest.TestCase):
         sys.path.insert(0, BIN)
         import herdr_task.revive as revive
         self.r, self.mock = revive, mock
-        self.dir = tempfile.mkdtemp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
         self.log = os.path.join(self.dir, "S1.jsonl")
         open(self.log, "w").close()
         self.terms = {}
         self.sent, self.sent_env, self.screens, self.sessions = [], [], {}, {}
+        self.handoffs = []
+        self.clock = 1000
+        self.send_error = self.label_error = False
 
         def hc(args, env=None):
             out, code = "", 0
             if args[:2] == ["hc", "label"]:
+                if self.label_error:
+                    return subprocess.CompletedProcess(args, 1, "", "label refused")
                 k, v = args[3].split("=", 1)
                 self.terms[args[2]].setdefault("labels", {})[k] = v
             elif args[:2] == ["hc", "send"]:
-                # each line first clears a parent Claude Code session's markers (SHEP-86)
-                self.assertTrue(args[3].startswith(revive.CLEAN_ENV + " "), args[3])
-                self.sent.append((args[2], args[3][len(revive.CLEAN_ENV) + 1:]))
+                head, name = shlex.split(args[3])
+                self.assertEqual(head, ".")
+                handoff = Path(name)
+                record = self.r.read_record(self.terms[args[2]])
+                self.assertEqual(record["attempt"], handoff.name)  # reservation precedes delivery
+                self.assertEqual(handoff.stat().st_mode & 0o777, 0o600)
+                self.handoffs.append((handoff, args[3]))
+                payload = "\n".join(handoff.read_text().splitlines()[2:-1])
+                self.assertTrue(payload.startswith(revive.CLEAN_ENV + " "), payload)
+                self.sent.append((args[2], payload[len(revive.CLEAN_ENV) + 1:]))
                 self.sent_env.append(env)
+                code = int(self.send_error)
             elif args[:2] == ["hc", "read"]:
                 out = self.screens.get(args[2], "")
             else:
@@ -3908,6 +3926,7 @@ class Revive(unittest.TestCase):
             raise AssertionError(f"hc {args}")
         self.tasks = {"dev#6": {"id": 6, "state": "running", "agents": []}}
         for name, value in (("run", hc), ("hc_json", hc_json), ("session_of", lambda pid: self.sessions.get(pid, (None, None))),
+                            ("now", lambda: self.clock), ("PAYLOADS", Path(self.dir) / "recovery"),
                             ("task_of", lambda k: self.tasks.get((k.get("labels") or {}).get("herdr.task")))):
             p = mock.patch.object(revive, name, value)
             p.start()
@@ -3938,11 +3957,21 @@ class Revive(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.crash("t1")
         report = self.tick()
-        self.assertEqual(report["revived"], [{"terminal": "t1", "how": "resume", "session": "S1"}])
+        self.assertEqual(report["revive_submitted"], [{"terminal": "t1", "how": "resume"}])
+        self.assertNotIn("revived", report)
         self.assertEqual(self.sent, [("t1", "cd /home/me/app && command claude --model opus --resume S1")])
         # Once: the next tick types nothing again, even while the agent starts.
         self.tick()
         self.assertEqual(len(self.sent), 1)
+
+        # Once it is actually in the same session, confirm and remember its direct launch.
+        self.terms["t1"]["foreground"] = {"pid": 201, "name": "claude", "argv": ["claude", "--resume", "S1"]}
+        self.sessions[201] = ("S1", self.log)
+        report = self.tick()
+        self.assertEqual(report["revived"], [{"terminal": "t1", "how": "resume", "session": "S1"}])
+        self.crash("t1", pid=300)
+        self.tick()
+        self.assertIn("command claude --model opus --resume S1", self.sent[1][1])
 
     def test_the_line_goes_into_the_shell_with_no_caller(self):
         """SHEP-202 (GitHub #925): the scheduler runs under an agent's HC_TERMINAL_ID, and hc then wraps the typed
@@ -3992,11 +4021,15 @@ class Revive(unittest.TestCase):
         self.tick()
         self.crash("t1")
         self.tick()
-        self.screens["t1"] = "$ claude --resume S1\nNo conversation found with session ID: S1\n$ "
+        # An old failure still in the same scrollback is not this attempt's response.
+        self.screens["t1"] = "No conversation found with session ID: S1\n$ "
+        self.assertEqual(self.tick(), {})
+        marker = self.r.START_MARKER + self.handoffs[0][0].name
+        self.screens["t1"] += f"\n{marker}\nNo conversation found with session ID: S1\n$ "
         with self.mock.patch.object(self.r, "template_of", lambda name="assistant": ("claude", None)):
             report = self.tick()
             self.tick()
-        self.assertEqual(report["revived"][0]["how"], "fresh")
+        self.assertEqual(report["revive_submitted"][0]["how"], "fresh")
         self.assertEqual(len(self.sent), 2)
         self.assertIn("<restart>", self.sent[1][1])
 
@@ -4007,7 +4040,60 @@ class Revive(unittest.TestCase):
         self.crash("t1")
         report = self.tick()
         self.assertEqual(self.sent, [])
-        self.assertEqual(report["revived"][0]["how"], "running")
+        self.assertEqual(report["revive_skipped"][0]["how"], "running")
+
+    def test_two_recovered_shells_do_not_submit_the_same_resume(self):
+        self.assistant()
+        self.assistant("t2", pid=300, agent_pid=301)
+        self.tick()
+        self.crash("t1", pid=200)
+        self.crash("t2", pid=400)
+        self.tick()
+        self.tick()
+        self.assertEqual([t for t, _ in self.sent], ["t1"])
+
+    def test_unconfirmed_delivery_expires_without_typing_again(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        self.tick()
+        stub, _ = self.handoffs[0]
+        os.utime(stub, (1, 1))
+        self.clock += self.r.START_MS
+        self.assertEqual(self.tick()["revive_failed"][0]["terminal"], "t1")
+        self.assertTrue(self.r.read_record(self.terms["t1"])["failed"])
+        self.assertFalse(stub.exists())
+        self.assertEqual(self.tick(), {})
+        self.assertEqual(len(self.sent), 1)
+
+    def test_legacy_submission_is_reported_failed_without_typing_over_the_shell(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        rec = dict(self.r.read_record(self.terms["t1"]), pid=200, how="resume", sent=self.clock)
+        self.r.write_record(self.terms["t1"], rec)
+        self.clock += self.r.START_MS
+        self.assertIn("revive_failed", self.tick())
+        self.assertEqual(self.sent, [])
+
+    def test_ambiguous_send_failure_is_never_submitted_again(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        self.send_error = True
+        self.assertIn("revive_failed", self.tick())
+        self.assertFalse(self.handoffs[0][0].exists())
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_recovery_is_not_sent_without_a_reservation(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        self.label_error = True
+        self.assertIn("revive_failed", self.tick())
+        self.assertEqual(self.sent, [])
+        self.assertEqual(list(self.r.PAYLOADS.iterdir()), [])
 
     def test_a_worker_resumes_with_its_task_browser(self):
         self.terms["t5"] = {"address": "t5", "state": "live", "pid": 500, "cwd": "/wt", "name": "shep-6-web",
@@ -4061,9 +4147,49 @@ class Revive(unittest.TestCase):
         self.terms["t5"] = {"address": "t5", "state": "live", "pid": 500, "cwd": "/wt", "name": "shep-6-web", "argv": ["claude"],
                             "labels": {"herdr.task": "dev#6"}}
         self.crash("t5")
+        self.terms["t5"]["argv"].append("-l")
         with self.mock.patch("herdr_task.launch.own_argv", lambda argv, *_: argv):
             self.tick()
         self.assertTrue(self.sent[0][1].startswith("cd /wt && HERDR_BROWSER_TASK='dev#6' claude --resume S1 'Herdr restarted"), self.sent)
+
+    def test_shell_handoff_preserves_arguments_and_is_only_consumed_by_its_shell(self):
+        directory = Path(self.dir) / "work tree's directory"
+        directory.mkdir()
+        worker = Path(self.dir) / "claude"
+        worker.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "print(json.dumps([sys.argv[1:], os.getcwd(), os.environ['HERDR_BROWSER_TASK'], "
+            "[os.environ.get(k) for k in ('CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_USE_BEDROCK')]]))\n"
+        )
+        worker.chmod(0o700)
+        args = ["--settings", json.dumps({"value": "x" * 1600 + " café ' \\"}, ensure_ascii=False),
+                "--resume", "session-id", "text ' $HOME `uname` \\\nend", ""]
+        env = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", CLAUDECODE="1",
+                   CLAUDE_CODE_CHILD_SESSION="1", CLAUDE_CODE_USE_BEDROCK="1")
+        shells = [(["/bin/bash", "--noprofile", "--norc"],
+                   "shopt -s expand_aliases\nalias claude='claude --from-shell'\n")]
+        if fish := shutil.which("fish"):
+            shells.append(([fish, "--no-config"], "function claude; command claude --from-shell $argv; end\n"))
+        for shell, setup in shells:
+            for direct in (False, True):
+                with self.subTest(shell=shell[0], direct=direct), subprocess.Popen(
+                    shell, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ) as p:
+                    k = {"pid": p.pid, "argv": [shell[0]], "labels": {"herdr.task": "dev#6"}}
+                    path, line = self.r.stage_launch(k, {"cwd": str(directory)}, ["claude", *args], direct)
+                    self.assertLess(len(line), 256)
+                    foreign = subprocess.run(shell, input=line + "\n", env=env, capture_output=True, text=True)
+                    self.assertEqual(foreign.stdout, "")
+                    self.assertTrue(path.exists())
+                    out, err = p.communicate(setup + line + "\n" + line + "\n", timeout=10)
+                    self.assertEqual(
+                        json.loads(out.splitlines()[1]),
+                        [args if direct else ["--from-shell", *args], str(directory.resolve()), "dev#6", [None, None, "1"]],
+                        err,
+                    )
+                    self.assertEqual(len(out.splitlines()), 2)
+                    self.assertFalse(path.exists())
 
 
 class AutomationFromAnotherMachine(unittest.TestCase):

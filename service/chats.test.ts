@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Hub } from "./hub.ts";
 import { Chats } from "./chats.ts";
+import { Compat } from "./compat.ts";
 
 // A throwaway home with one Claude session: the agent with pid 4242 writes to its log.
 const home = mkdtempSync(join(tmpdir(), "chats-test-"));
@@ -53,6 +54,25 @@ test("a followed chat finds the log of an agent that starts in its terminal late
   expect(r.state).toBe("ready");
   expect(r.path).toBe(log);
   expect(seen.at(-1)).toBe("ready");
+});
+
+test("a followed worker chat shows failed recovery when only its terminal label changes", async () => {
+  const h = hub(), compat = new Compat(), chats = new Chats(h);
+  const key = "DEMO-1/worker";
+  feed(h, "restarted", "t8", { address: "t8", state: "live", pid: 4000, argv: ["zsh", "-l"], labels: {},
+    foreground: { name: "zsh", pid: 4000, argv: ["zsh", "-l"] } });
+  const seen: (string | undefined)[] = [];
+  chats.watch("t8", (reader, terminal) => seen.push(compat.chat(key, reader, terminal).notice));
+  const waitFor = async (wanted: string | undefined) => {
+    for (let i = 0; i < 30 && (!seen.length || seen.at(-1) !== wanted); i++) await Bun.sleep(100);
+    expect(seen.at(-1)).toBe(wanted);
+  };
+  await waitFor("unsupported");
+  feed(h, "labels", "t8", { labels: { "herdr.resume": JSON.stringify({ pid: 4000, failed: true }) } });
+  await waitFor("recoveryFailed");
+  feed(h, "foreground", "t8", { name: "claude", pid: 4242, argv: ["claude"], cwd: "/work/demo" });
+  await waitFor(undefined);
+  expect(chats.reader("t8")?.path).toBe(log);
 });
 
 // SHEP-90: a task's worker restarted in a new terminal (t1y's sh ended, t1z runs the agent): its followed chat stayed

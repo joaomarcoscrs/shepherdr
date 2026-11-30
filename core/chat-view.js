@@ -46,6 +46,8 @@ export const WORDS = {
   // A full-size notice instead of the conversation.
   opening: "Opening the conversation…",
   restarting: "Restarting the agent…",
+  recoveryFailed: "The agent didn't come back",
+  recoveryFailedBody: "Open its terminal to see what happened.",
   agentEnded: "This agent has ended",
   assistantEnded: "The Assistant has ended",
   assistantEndedBody: "Restart it to carry on the same conversation here.",

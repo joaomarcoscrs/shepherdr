@@ -79,17 +79,19 @@ class CodexSessionDiscovery(unittest.TestCase):
 
         # When the original process is gone, a repair from before the crash still resumes the fork.
         recovered = dict(self.term, pid=54010, argv=["/bin/bash"])
-        how, args, _ = revive.plan(recovered, record, set())
+        how, args, _, target = revive.plan(recovered, record, set())
         self.assertEqual(how, "resume")
         self.assertEqual(args, ["codex", "resume", "--approve-for-me", session_id(3)])
+        self.assertEqual((target["session"], target["log"]), (session_id(3), self.main))
 
     def test_guardian_only_clears_the_saved_target_until_the_parent_appears(self):
         self.open["54000"] = [self.guard, self.sibling]
         self.assertEqual(sessions.session_of(54000), (None, None))
         bad = revive.read_record(self.term)
-        how, args, _ = revive.plan(dict(self.term, pid=54010), bad, {session_id(1)})
+        how, args, _, target = revive.plan(dict(self.term, pid=54010), bad, {session_id(1)})
         self.assertEqual(how, "fresh")
         self.assertNotIn(session_id(1), args)
+        self.assertIsNone(target["session"])
         cleared = self.tick_label()
         self.assertIsNone(cleared["session"])
         self.assertIsNone(cleared["log"])

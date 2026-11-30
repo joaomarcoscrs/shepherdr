@@ -30,7 +30,7 @@ import { chatPane, chatLabel } from "./core/spaces.js";
 import * as fs from "fs/promises";
 import { LOG, Conversation, records, resultText, summary, excerpt, names, pilotLine } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
-import { ChatReader, KINDS, kindOf, nativeCursorTerminal, findChatLog, savedChatLog, chatLogArgs } from "./core/chat-reader.js";
+import { ChatReader, KINDS, kindOf, nativeCursorTerminal, recoveryFailed, findChatLog, savedChatLog, chatLogArgs } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
 import { words, howAnswered, codexOnScreen, codexSteps, ownsLogin, loginId, LOGIN_WAITING_SH, ANSWER_ONCE } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
@@ -1296,6 +1296,12 @@ done; true`, "x", this.askDir, addr]);
     const pane = this.lastPane ?? (this.slot && this.slotRec()?.pane) ?? null;
     if (!this.thread && !this.inner && !this.swapping && !t.labels?.["herdr.chat"] && pane && !panes().some((p) => p.terminal === this.addr)
       && panes().some((p) => p.pane === pane && p.mod === "chat")) await hc(["label", this.addr, `herdr.chat=${chatLabel(pane)}`]);
+    if (recoveryFailed(t)) { this.set("recoveryFailed", cx); return; }
+    if (this.phase === "recoveryFailed") {
+      this.path = null;
+      this.reset();
+      this.set("finding", cx);
+    }
     const kind = kindOf(t);
     const format = nativeCursorTerminal(t) ? "cursor-native" : null;
     // Back at its shell because the session it resumed is gone: a new agent starts there.
@@ -4745,6 +4751,7 @@ done; true`, "x", this.askDir, addr]);
       && !this.nativeCursor() && openCard(this.addr);
     if (!startupCard) {
       const open = this.button("chat-open-terminal", WORDS.openTerminal,"mods/workspace-chrome/terminal.svg", "primary", t, () => this.toTerminal());
+      if (this.phase === "recoveryFailed") return root.child(this.notice(t, WORDS.recoveryFailed, WORDS.recoveryFailedBody, [open]));
       if (this.phase === "unsupported") return root.child(this.notice(t, WORDS.unsupported, WORDS.unsupportedBody, [open]));
       if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
       if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
