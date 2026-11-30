@@ -22,8 +22,8 @@ from .agents import (
 )
 from .sessions import refresh_sessions, saved_codex_log
 from .github import (already_merged, base_pushes, checks_missing, github_unreachable, pr_for_branch, checks_since, drop_branch, expected_checks, finish, gh, github, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
-                     pr_pending, pr_problem, pr_view, remote_of, update_main, watch_main)
-from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
+                     pr_pending, pr_prepare, pr_problem, pr_view, remote_of, update_main, watch_main)
+from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING, ReadyChanged
 from .launch import (
     base_ref, brief, caller_labels, caller_space, current_base, default_space, folder_for, handoff, launch, name_tabs,
     own_path, parent_for, resume_argv, retag_tabs, set_branch, tab_title, task_assistant, task_tabs,
@@ -506,15 +506,36 @@ def cmd_ready(args):
             raise Fail(f"{s.ref(t)} is already done.")
         wt = t.get("worktree") if t.get("mode") == "worktree" else None
         has_worktree = bool(wt and os.path.isdir(wt))
+        head = None
         if has_worktree:
-            if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
+            clean, changes, _ = git(wt, "status", "--porcelain", "--untracked-files=no")
+            if not clean or changes:
                 raise Fail(f"{wt} has uncommitted changes. Commit them, then run ready again.")
-            t["head"] = git(wt, "rev-parse", "HEAD")[1]
-            own_work(s, t)
+            ok, head, _ = git(wt, "rev-parse", "HEAD")
+            if not ok or not head:
+                raise Fail("Couldn't read the task worktree's commit. Restore it and run ready again.")
         dv = delivery_of(t)
         pushed = base_pushes(s, t) if dv["mode"] == "open_pr" and has_worktree and not t.get("existing_pr") else {}
         existing = dv["mode"] == "open_pr" and bool(pushed or t.get("existing_pr"))
-        refused = review_refusal(s, t, wt, existing=True) if existing else review_refusal(s, t, wt)
+        refused = None
+        if (has_worktree and not existing and (t.get("pr") or not (t.get("start") and in_base(s, t)))
+                and git(wt, "remote")[1] and (repo := github(s))):
+            try:
+                prepared = pr_prepare(s, t, repo, head)
+            except ReadyChanged:
+                raise
+            except Fail as e:
+                refused = str(e)
+            else:
+                if prepared != head:
+                    t["reconciled_head"] = prepared
+                    t.pop("handoff", None)
+                    head = prepared
+        if not refused and has_worktree:
+            t["head"] = head
+            own_work(s, t)
+        if not refused:
+            refused = review_refusal(s, t, wt, existing=True) if existing else review_refusal(s, t, wt)
         if not refused and existing and not has_worktree:
             refused = "The worktree is missing. Restore it before handing off the existing pull request."
         if not refused and dv["mode"] == "open_pr" and has_worktree and (existing or not (t.get("start") and in_base(s, t))):
@@ -525,8 +546,7 @@ def cmd_ready(args):
             refused = branch_update.check(s, t)
         if refused:
             # Kept (the task's line says why it waits); refused after the store is saved.
-            if existing:
-                back_to_work(s, t, "its existing pull request needs a verified hand-off")
+            back_to_work(s, t, "its current commit needs another Ready check")
             s.dirty = True
         else:
             if said:
@@ -562,6 +582,8 @@ def cmd_ready(args):
         raise Fail(refused)
     with open_store(args) as s:
         t = s.find(args.id)
+        if head and (wt != t.get("worktree") or head != t.get("head") or git(wt, "rev-parse", "HEAD")[1] != head):
+            raise Fail("The task worktree moved during Ready. Run ready again to check its current commit.")
         if existing and (handoff != (t.get("handoff"), t["state"], t.get("ready_at"))
                          or wt != t.get("worktree") or git(wt, "rev-parse", "HEAD")[1] != handoff[0]["head"]):
             raise Fail("The existing PR hand-off changed during ready. Run ready again.")
@@ -672,6 +694,8 @@ def base_merges_only(s, t, wt, reviewed, head):
     for _ in range(100):
         if c in reviewed:
             return c != head
+        if c == t.get("reconciled_head"):
+            return False  # Ready adopted a remote commit that needs its own review.
         ok, line, _ = git(wt, "rev-list", "--parents", "-n", "1", c)
         parts = line.split() if ok else []
         if len(parts) != 3:
@@ -860,7 +884,7 @@ def back_to_work(s, t, why, said=WORKING_AGAIN, auto=False):
     return True
 
 
-READY_BUT = "is ready, but:"  # finalize() couldn't push or open its pull request
+READY_BUT = "couldn't finish Ready:"  # finalize() couldn't push or open its pull request
 
 
 def finalize(s, t, *, existing=None):
@@ -878,13 +902,20 @@ def finalize(s, t, *, existing=None):
         # Pushed and opened before it shows Ready: the push lets the task list go while its hooks run
         # (#1007), and a Ready task without its pull request yet could be accepted (merged here) meanwhile.
         try:
-            pr = pr_open(s, t, repo, t.get("summary"))
+            pr = pr_open(s, t, repo, t.get("summary"), head=t.get("head"))
+        except ReadyChanged:
+            raise
         except Fail as e:
             failed = str(e)
     elif not local and os.path.isdir(wt) and github_unreachable(s):
         # #988: a GitHub repo gh couldn't reach just now: never on as if it had no GitHub (Accept would
         # merge it here while a pull request, its agent's, stays open there).
         failed = f"Couldn't reach GitHub to open its pull request: {github_unreachable(s)}"
+    if failed:
+        back_to_work(s, t, "its pull request delivery failed")
+        t["attention"] = failed
+        s.dirty = True
+        return f"{s.ref(t)} {READY_BUT} {failed} Tell the person."
     t["state"], t["ready_at"] = "ready", now()
     for k in ("attention", "merge_requested", "review"):
         t.pop(k, None)
@@ -897,10 +928,9 @@ def finalize(s, t, *, existing=None):
         t.pop("auto_merge", None)
         return msg + (" Nothing to merge (no commits beyond its base)." if t.get("nothing_to_merge") else "") + \
             " The person accepts it in the Tasks panel."
-    if failed:
-        t["attention"] = failed
-        return f"{s.ref(t)} {READY_BUT} {failed} Tell the person."
     if repo:
+        if t.get("head"):
+            pr["ready_head"] = t["head"]
         pr["checked"] = 0
         # Working until its checks are done and GitHub knows it can merge (the tick: pr_wait()).
         pr["wait"] = PR_CHECKS_RUNNING
@@ -1326,6 +1356,9 @@ def merge_now(s, t):
         return f"Couldn't reach pull request #{n} on GitHub."
     note_checks(s, t, v)
     if v.get("state") != "MERGED":
+        ready_head = t["pr"].get("ready_head")
+        if ready_head and v.get("headRefOid") != ready_head:
+            return "The pull request moved after Ready. Run ready again to check its current commit."
         problem = pr_problem(v)
         if problem:
             t["attention"], t["attention_at"] = problem, now()

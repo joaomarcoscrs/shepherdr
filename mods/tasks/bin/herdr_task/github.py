@@ -166,26 +166,106 @@ def existing_pr_target(repo, branch):
     return target
 
 
-def pr_push(s, task, repo):
-    """Pushes the task's branch for its pull request, with the task list's lock let go meanwhile
-    (#1007: a pre-push hook can run for many minutes, and every other herdr-task command here waited
-    on it). Only what its remote lacks (#795); a pull request it continues gets its new commits on
-    its own branch, never forced (#828)."""
-    wt, br = task["worktree"], task["branch"]
+class ReadyChanged(Fail):
+    """The task changed while Ready had its store unlocked."""
+
+
+def pr_branch(task):
+    return task["worktree"], task["branch"], (task.get("pr") or {}).get("branch") or task["branch"]
+
+
+@contextlib.contextmanager
+def delivery_unlocked(s, task):
+    fields = ("worktree", "branch", "state", "ready_at", "head", "pr", "handoff")
+
+    def delivery_state():
+        return tuple(task.get(k) for k in fields)
+
+    before = delivery_state()
+    try:
+        with released(s):
+            yield
+    finally:
+        tasks = s.data.get("tasks") if getattr(s, "released", None) else None
+        if before != delivery_state() or (tasks is not None and not any(t is task for t in tasks)):
+            raise ReadyChanged("The task changed during PR delivery. Run ready again.")
+
+
+def remote_tip(wt, remote, ref):
+    # Read the server that will receive the push, even when origin has a separate push URL.
+    ok, urls, _ = git(wt, "remote", "get-url", "--push", "--all", remote)
+    if not ok or len(urls.splitlines()) != 1:
+        raise Fail(f"Couldn't resolve a single push destination for {remote}. Check your Git remote and run ready again.")
+    ok, rows, _ = git(wt, "ls-remote", "--refs", "--", urls, ref)
+    if ok and not rows:
+        return urls, None
+    fields = rows.split()
+    if ok and len(fields) == 2 and fields[1] == ref and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[0]):
+        return urls, fields[0]
+    raise Fail(f"Couldn't read {remote}'s {ref.removeprefix('refs/heads/')}. Check remote access and run ready again.")
+
+
+def pr_prepare(s, task, repo, head):
+    """Bring a behind worktree up to its PR branch before Ready checks the commit."""
+    if not (task.get("pr") or {}).get("number") and pr_at_tip(task, repo):
+        s.dirty = True
+    wt, br, to = pr_branch(task)
     remote = remote_of(s.loc["folder"])
-    to = (task.get("pr") or {}).get("branch") or br
-    has, tip, _ = git(wt, "rev-parse", "--verify", "--quiet", f"refs/heads/{br}")
-    seen, there, _ = git(wt, "ls-remote", remote, f"refs/heads/{to}")
-    if has and tip and seen and there.split()[:1] == [tip]:
-        return
-    with released(s):
-        ok, out, err = git(wt, "push", "--force-with-lease", "-u", remote, br) if to == br else \
-            git(wt, "push", remote, f"{br}:refs/heads/{to}")
+    ref = f"refs/heads/{to}"
+    with delivery_unlocked(s, task):
+        url, there = remote_tip(wt, remote, ref)
+        if there and there != head:
+            if not git(wt, "cat-file", "-e", f"{there}^{{commit}}")[0] and not git(
+                    wt, "fetch", "--no-tags", "--no-write-fetch-head", "--", url, there)[0]:
+                raise Fail(f"Couldn't fetch the current head of {remote}/{to}. Check remote access and run ready again.")
+            if not git(wt, "merge-base", "--is-ancestor", there, head)[0]:
+                if not git(wt, "merge-base", "--is-ancestor", head, there)[0]:
+                    raise Fail(f"Couldn't fast-forward {br}: its history and {remote}/{to} have diverged or couldn't be verified. "
+                               "Fetch and reconcile the branches, then run ready again.")
+                ff_pr_branch(wt, br, head, there, f"{remote}/{to}")
+                head = there
+    if git(wt, "rev-parse", "HEAD")[1] != head:
+        raise Fail("The worktree changed while checking the pull request. Run ready again.")
+    return head
+
+
+def ff_pr_branch(wt, br, head, there, target):
+    top = git(wt, "rev-parse", "--show-toplevel")[1]
+    if (not top or os.path.realpath(top) != os.path.realpath(wt)
+            or git(wt, "symbolic-ref", "--quiet", "HEAD")[1] != f"refs/heads/{br}"
+            or git(wt, "rev-parse", "HEAD")[1] != head):
+        raise Fail(f"Couldn't fast-forward to {target}. Check out {br} in its task worktree and run ready again.")
+    clean, changes, _ = git(wt, "status", "--porcelain", "--untracked-files=no")
+    if not clean or changes:
+        raise Fail(f"Couldn't fast-forward to {target}. Finish or save local changes and run ready again.")
+    ok, out, err = git(wt, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", there)
     if not ok:
-        raise Fail(f"Couldn't push {br}" + (f" to {to}" if to != br else "") + f": {push_error(out, err)}")
+        raise Fail(f"Couldn't fast-forward to {target}. Resolve the worktree issue and run ready again.\n{push_error(out, err)}")
 
 
-def pr_open(s, task, repo, summary=None):
+def pr_push(s, task, repo, *, head=None):
+    """Deliver the selected commit with a non-force push, outside the task-list lock (#1007)."""
+    wt, br, to = pr_branch(task)
+    remote = remote_of(s.loc["folder"])
+    ref = f"refs/heads/{to}"
+    with delivery_unlocked(s, task):
+        has, tip, _ = git(wt, "rev-parse", "--verify", "--quiet", f"refs/heads/{br}")
+        if not has or not tip or (head is not None and tip != head):
+            raise Fail(f"The commit on {br} changed or couldn't be read. Check the task worktree and run ready again.")
+        _, there = remote_tip(wt, remote, ref)
+        if there != tip:
+            # A configured mirror would force updates. Deliver just this commit and branch.
+            ok, out, err = git(wt, "-c", f"remote.{remote}.mirror=false", "push", "--no-follow-tags", "--", remote, f"{tip}:{ref}")
+            if not ok:
+                raise Fail(f"Couldn't push {br}" + (f" to {to}" if to != br else "")
+                           + f". Resolve the push failure and run ready again.\n{push_error(out, err)}")
+            if to == br:
+                git(wt, "branch", f"--set-upstream-to={remote}/{br}", br)
+    if head is not None and git(wt, "rev-parse", "HEAD")[1] != head:
+        raise Fail("The worktree moved during PR delivery. Run ready again to check its current commit.")
+
+
+def pr_open(s, task, repo, summary=None, *, head=None):
     """Pushes the task's branch and opens its pull request (or keeps the open one, also one opened
     by hand or by its agent for the branch: SHEP-13's "already exists"). Its description follows
     each ready (#1004) when Herdr wrote it."""
@@ -193,10 +273,8 @@ def pr_open(s, task, repo, summary=None):
     # Continuing a pull request already open on another branch, its work pushed there (#828): that
     # one is the task's, never a second with the same commits.
     if not (task.get("pr") or {}).get("number") and pr_at_tip(task, repo):
-        if summary:
-            pr_note(task, repo, summary)
-        return task["pr"]
-    pr_push(s, task, repo)
+        s.dirty = True
+    pr_push(s, task, repo, head=head)
     pr = task.get("pr") or {}
     if pr.get("number"):
         ok, out, _ = gh("pr", "view", str(pr["number"]), "--repo", repo, "--json", "state", "-q", ".state")
@@ -208,7 +286,8 @@ def pr_open(s, task, repo, summary=None):
         if pr.get("branch"):
             # The other branch's pull request it continued was closed or merged: its own branch from here.
             task.pop("pr")
-            return pr_open(s, task, repo, summary)
+            s.dirty = True
+            return pr_open(s, task, repo, summary, head=head)
     if pr_adopt(task, repo):
         pr_describe(s, task, summary)
         if summary:
