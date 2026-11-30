@@ -22,6 +22,14 @@ function resumeRecord(t) {
   try { return JSON.parse(label); } catch { return null; }
 }
 
+// Only show a failed recovery for the shell it was aimed at. A later program or a
+// replacement shell can already be running before the scheduler updates the label.
+export function recoveryFailed(t) {
+  const rec = resumeRecord(t);
+  return t?.state === "live" && rec?.failed === true && Number.isSafeInteger(t.pid)
+    && rec.pid === t.pid && !reportedKind(t) && (!t.foreground || t.foreground.pid === t.pid);
+}
+
 // Provider recognition also covers a native worker still starting, so it can never get an ACP composer.
 // Its actual transcript is accepted only after the foreground's store confirms the resume record.
 export function nativeCursorTerminal(t) {
@@ -101,7 +109,7 @@ export class ChatReader {
     this.records = [];
     this.conv = null;
     this.bg = new BgJobs(); // what it left running in the background
-    this.state = "finding"; // finding | pending (no log yet) | ready | none (not a chat agent) | missing
+    this.state = "finding"; // finding | pending | ready | none | missing | recoveryFailed
   }
 
   log(args) { return this.io.sh(LOG, chatLogArgs(this.format, args), this.machine); }
@@ -123,6 +131,12 @@ export class ChatReader {
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t) {
     if (this.pinned) return false;
+    if (recoveryFailed(t)) {
+      if (this.state === "recoveryFailed") return false;
+      this.reset();
+      this.state = "recoveryFailed";
+      return true;
+    }
     const kind = kindOf(t);
     const pid = t?.foreground?.pid;
     const format = nativeCursorTerminal(t) ? "cursor-native" : null;
