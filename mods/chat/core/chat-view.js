@@ -16,6 +16,7 @@ export const WORDS = {
   subOpen: "Open its chat",
   askingInTerminal: "The agent is asking something in the terminal.",
   openTerminal: "Open terminal",
+  answerInTerminal: "Answer in terminal",
   cursorTerminal: "Send messages and answer Cursor in the terminal.",
   replyInstead: "Reply instead…",
   // Cursor's chat bridge (SHEP-17): a message never answers its permission; it goes once that is answered

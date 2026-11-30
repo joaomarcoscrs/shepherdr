@@ -32,7 +32,7 @@ import { LOG, Conversation, records, resultText, summary, excerpt, names, pilotL
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader, KINDS, kindOf, nativeCursorTerminal, findChatLog, savedChatLog, chatLogArgs } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
-import { words, howAnswered, codexOnScreen, codexSteps, ownsLogin, loginId, LOGIN_WAITING_SH, ANSWER_ONCE } from "./core/asks.js";
+import { words, howAnswered, codexOnScreen, codexSteps, ownsLogin, loginId, LOGIN_WAITING_SH, ANSWER_ONCE, pendingClaudeQuestion, claudeQuestionPreview } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
 import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, resolveArtifacts, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed } from "./core/chat-view.js";
 // Sending the person's words, as the web app does (core/send.js).
@@ -40,7 +40,7 @@ import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, me
 // hc whose send goes as the person, with no caller: never "Another agent" on another machine (SHEP-3, core/person.js).
 import { asPerson } from "./core/person.js";
 import { historyLines } from "./core/mouse-leak.js";
-import { AskCards, linkCtl } from "./cards.js";
+import { AskCards, headStrip, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastUp, toastWho, plainError } from "./ui.js";
 import { answerAsk, stillWaiting } from "./answers.js";
@@ -1045,6 +1045,12 @@ done; true`, "x", this.askDir, addr]);
     return near.length ? Math.max(at, Math.max(...near) + 1) : at;
   }
 
+  claudeQuestion() {
+    if (this.kind !== "claude" || !this.path || this.path !== this.claudeLog || this.ended || this.swapping || this.asks.length || openCard(this.addr)) return null;
+    const question = pendingClaudeQuestion(this.conv?.items, this.status());
+    return question && terminals().find((k) => k.address === this.addr)?.report?.kind !== "auth" ? question : null;
+  }
+
   // The cards waiting in this chat, each with its moment: this agent's own (an ask, a secret,
   // its start screen) and, in an Assistant's chat, its tasks' workers'. Each:
   // { id, at, strips, owner (its AskCards, for keys), ask, question (a questions card) }.
@@ -1052,6 +1058,17 @@ done; true`, "x", this.askDir, addr]);
     const out = [];
     const native = this.nativeCursor();
     for (const a of this.asks.filter((a) => !native || a.words.kind === "login")) out.push({ id: `card:${a.id}`, at: askAt(a.id), strips: this.cards.strips(a, { who: this.cli() }), owner: this.cards, ask: a, question: a.words.kind === "questions" });
+    const cqPreview = this.claudeQuestion();
+    if (cqPreview) {
+      const addr = this.addr;
+      const links = [linkCtl(`ask-preview-terminal-${cqPreview.id}`, WORDS.answerInTerminal, () => {
+        if (this.addr === addr && this.claudeQuestion() === cqPreview) this.toTerminal();
+      })];
+      out.push({ id: `card:preview:${cqPreview.id}`, at: cqPreview.at, item: cqPreview, question: true, strips: [
+        headStrip({ who: this.cli(), links }),
+        { key: "words", kind: "detail", lines: claudeQuestionPreview(cqPreview).split("\n"), clip: null },
+      ] });
+    }
     const cq = this.codexCard();
     if (cq) out.push({ id: `card:${cq.id}`, at: cq.at, strips: this.codexCards.strips(cq, { who: "Codex" }), owner: this.codexCards, ask: cq, question: true });
     for (const a of this.sasks ?? []) {
@@ -1327,6 +1344,7 @@ done; true`, "x", this.askDir, addr]);
     // Not in its session yet. A reported startup prompt can show its card without opening
     // the composer, which could otherwise send to the terminal before the card is confirmed.
     const reportedStartWithoutLog = !path && Boolean(t.status);
+    this.claudeLog = kind === "claude" && path !== "pending" ? path : null;
     if (!path && !format && starting(t)) path = "pending";
     if ((!path || path === "pending") && this.kind === "codex" && this.path) {
       this.path = null;
@@ -1635,9 +1653,8 @@ done; true`, "x", this.askDir, addr]);
     const mm = !msg.files?.length && /^\/model(?:\s+(\S+))?\s*$/i.exec(msg.text ?? "");
     if (mm) { this.modelCommand(mm[1] ?? null, cx); return; }
     if (this.phase === "fresh") { this.startAgent(msg, cx); return; }
-    // The CLI shows its own start screen (a card here): typed words could pick one of its
-    // choices, so they wait until it is answered (drainQueue()).
-    if (openCard(this.addr)) { this.queue.push(msg); return; }
+    // For a terminal prompt shown in the timeline, hold normal messages until it is answered.
+    if (openCard(this.addr) || this.claudeQuestion()) { this.queue.push(msg); return; }
     // Cursor's chat bridge asks (a card, or its menu in the terminal): words never answer or reject it there, so they
     // wait here until it is answered and the turn ends (drainQueue()), never closing it as "Reply instead" (SHEP-17).
     if (this.kind === "cursor" && (this.asks.length || this.status() === "blocked")) { this.queue.push(msg); cx.notify(); return; }
@@ -1667,8 +1684,8 @@ done; true`, "x", this.askDir, addr]);
         // last time gets only its Enter now, never typed twice)
         r = await sendTyped(this.sendIo(cx), this.addr, this.kind, p.sent, SETTLE, !!msg.stuck);
         msg.stuck = !!r.stuck;
-        // Cursor's bridge began asking meanwhile: the words wait until it is answered (as above), never Esc'd in
-        if (r.code !== 0 && refusal(r).kind === "blocked" && this.kind === "cursor") {
+        // A prompt appeared while the message was on its way. Hold it without pressing Esc.
+        if (r.code !== 0 && refusal(r).kind === "blocked" && (this.kind === "cursor" || this.claudeQuestion())) {
           this.pending = this.pending.filter((x) => x !== p);
           this.queue.push(msg);
           cx.notify();
@@ -3168,9 +3185,9 @@ done; true`, "x", this.askDir, addr]);
     // Cards waiting on the person, in the timeline at their moment (DECISIONS, Chat): this
     // agent's own question in place of its "Asked you" line, the rest by time.
     const cards = this.timelineCards();
-    const ownQ = cards.find((c) => c.question && c.owner === this.cards);
+    const ownQ = cards.find((c) => c.question && (c.owner === this.cards || c.item));
     let qAt = -1;
-    if (ownQ) for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === "ask" && !items[i].closed) { qAt = i; break; }
+    if (ownQ) qAt = ownQ.item ? items.indexOf(ownQ.item) : items.findLastIndex((x) => x.kind === "ask" && !x.closed);
     const tasks = [...news.extra, ...this.askEnds.map((e) => ({ at: e.at, row: { kind: "askend", id: `ae:${e.id}`, text: `${e.title} · ${e.how}` } })), ...screenEnds,
       ...cards.filter((c) => !(c === ownQ && qAt >= 0)).map((c) => ({ at: c.at, card: c }))]
       .sort((a, b) => a.at - b.at);
@@ -3832,6 +3849,7 @@ done; true`, "x", this.askDir, addr]);
           .child(div().text_size(11).text_color(t.dim).child("Esc")));
     }
     if (st === "blocked") {
+      if (this.claudeQuestion()) return null;
       return div().flex_none().w_full().max_w(COLUMN + 28).mx_auto().px(14).pt(6).child(h_flex().px(12).py(10).gap(10).items_center().rounded(10)
         .bg(t.surface).border_1().border_color(t.border)
         .child(div().size(8).flex_none().rounded(4).bg(t.blocked))
@@ -4054,6 +4072,7 @@ done; true`, "x", this.askDir, addr]);
   // Held messages, each with Edit and Cancel; they go once the agent is free.
   queued(t) {
     if (!this.queue.length) return null;
+    const waiting = this.claudeQuestion();
     const ghost = (id, label, fn) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(12).font_medium()
       .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); cx.notify(); })
@@ -4064,7 +4083,9 @@ done; true`, "x", this.askDir, addr]);
         .child(v_flex().flex_1().min_w(0)
           .child(div().truncate().text_size(12.5).text_color(t.foreground).child(m.label ?? (m.text || m.files.map((f) => f.name).join(", "))))
           .child(div().truncate().text_size(12).text_color(t.dim).child(WORDS.queued)))
-        .child(ghost(`queued-now-${m.id}`, WORDS.sendNow,(cx) => this.sendQueued(m, cx)))
+        .when(!waiting, (el) => el.child(ghost(`queued-now-${m.id}`, WORDS.sendNow, (cx) => {
+          if (!this.claudeQuestion()) this.sendQueued(m, cx);
+        })))
         .child(ghost(`queued-edit-${m.id}`, "Edit", (cx) => this.editQueued(m, cx)))
         .child(div().id(`queued-x-${m.id}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -4485,7 +4506,7 @@ done; true`, "x", this.askDir, addr]);
         .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground)
           .when(Boolean(this.boxSpare && this.lineH), (el) => el.mb(-this.lineH)))
         .when(!this.box.value().trim(), (el) => el.child(div().absolute().top(9).left(12).text_size(13).text_color(t.dim)
-          .child(this.asks.some((a) => a.words.kind === "login") ? "Confirm or cancel sign-in above" : this.asks.length || st === "blocked" ? (this.kind === "cursor" ? WORDS.waitsForAnswer : WORDS.replyInstead) : this.placeholder()))))
+          .child(this.asks.some((a) => a.words.kind === "login") ? "Confirm or cancel sign-in above" : this.asks.length || st === "blocked" ? (this.kind === "cursor" || this.claudeQuestion() ? WORDS.waitsForAnswer : WORDS.replyInstead) : this.placeholder()))))
       // While recording: the recording row. Else one row, on the right: what the agent runs on
       // (opens the picker), dictation, Send (or Call). Send never turns into Stop: while the
       // agent works it still sends (or queues) and calls; Stop is on the working line above.

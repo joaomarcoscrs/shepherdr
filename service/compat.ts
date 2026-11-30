@@ -16,7 +16,7 @@ const { senderName, briefLabel, firstUser, firstKeys, newsTimeline, resolveArtif
 import { mentionedIn } from "../core/send.js";
 import * as MEc from "../core/mentions.js";
 import * as SCc from "../core/screens.js";
-import { codexChoice, ALWAYS_CHOICE, LOGIN_CHOICES } from "../core/asks.js";
+import { codexChoice, pendingClaudeQuestion, claudeQuestionPreview, ALWAYS_CHOICE, LOGIN_CHOICES } from "../core/asks.js";
 const { SCREEN } = SCc as any;
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -586,7 +586,10 @@ export class Compat {
     const own = this.chats.get(key);
     // what pages sent it, known again in the log: the page's id comes back on it
     const sends = (own && this.sends.get(own)) || [], takenSends = new Set<string>();
-    const asking = !!own && (this.asks?.of(own) ?? []).some((a: any) => a.words?.kind === "questions");
+    const ownAsks = own ? this.asks?.of(own) ?? [] : [];
+    const asking = ownAsks.some((a) => a.words?.kind === "questions");
+    const claudePreview = own && own === reader.addr && reader.kind === "claude" && !reader.pinned && !ownAsks.length
+      && t?.state === "live" && t.status?.kind !== "auth" ? pendingClaudeQuestion(items, t.status?.state) : null;
     // Codex's own questions (request_user_input) waiting on its screen: a card that answers them there (SHEP-91), at
     // the end, in place of its "Asked you" box
     const codexAsk = reader.kind === "codex" && t?.status?.state === "blocked"
@@ -652,6 +655,9 @@ export class Compat {
       }
       else if (x.kind === "error" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, error: true });
       // its own question asked now shows as its card (at the end), in place of its "Asked you" box, as the window's
+      else if (x === claudePreview) messages.push({ id: x.id, who: "agent", at: x.at,
+        question: { id: `preview:${x.id}`, title: "Claude is waiting for an answer", kind: "Question", to: key,
+          screen: claudeQuestionPreview(x), terminal: true, choices: [] } });
       else if (x.kind === "ask" && !x.closed && (asking || x === codexCard)) continue;
       else if (x.kind === "ask" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, asked: x.closed === "answered" ? "answered" : x.closed ? "dismissed" : "open" });
       else if (x.kind === "news" && x.ref) {
@@ -687,7 +693,7 @@ export class Compat {
       if (!s && q.images) messages.push({ id: `${q.id}:n`, images: q.images, ...mark } as Message);
     }
     // what the agent asks now, as cards at the end of its chat
-    const ownedAsks = (addr ? this.asks?.of(addr) ?? [] : []).filter((a) => !nativeCursor || a.words.kind === "login");
+    const ownedAsks = ownAsks.filter((a) => !nativeCursor || a.words.kind === "login");
     for (const a of ownedAsks) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
     const auth = ownedAsks.length ? undefined : this.authQuestion(t, key);
     if (auth) messages.push({ id: auth.id, who: "agent", at: t.status_ms ?? Date.now(), question: auth });

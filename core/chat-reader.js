@@ -127,9 +127,9 @@ export class ChatReader {
     const pid = t?.foreground?.pid;
     const format = nativeCursorTerminal(t) ? "cursor-native" : null;
     const at = Date.now();
-    // A Codex terminal can change rollouts without changing PID (including /resume and /fork).
+    // Claude and Codex can change transcripts without changing PID.
     if (this.path && this.kind === kind && this.pid === pid && !format && !this.format
-      && (kind !== "codex" || (this.locatedAt !== null && at - this.locatedAt < 4000))) return false;
+      && (kind === "cursor" || (this.locatedAt !== null && at - this.locatedAt < 4000))) return false;
     const path = await findChatLog((script, args) => this.io.sh(script, args, this.machine), t, kind);
     if (path === "pending" || !path) {
       const was = this.state;

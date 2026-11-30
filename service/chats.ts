@@ -16,7 +16,7 @@ type Followed = { reader: ChatReader; pages: Set<Watcher>; busy: boolean; idleSi
   again?: boolean;
   /** its terminal's watch-only stream, and a read it asked for soon */
   stream?: { close(): void } | null; soon?: ReturnType<typeof setTimeout> | null; last?: number;
-  /** what its CLI said it does when last told (the working line's words while no call is open in its log) */
+  /** its last status and what it said while no call is open in its log */
   said?: string;
   /** its subagents as last told (SHEP-54): one starting, changing state or ending is news for its chat */
   kids?: string };
@@ -136,7 +136,7 @@ export class Chats {
       if (await f.reader.pull()) changed = true;
       if (await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too
-      const said = reportMsg(t);
+      const said = JSON.stringify([t?.state, t?.status?.state, t?.status?.kind, reportMsg(t)]);
       if (said !== f.said) { f.said = said; changed = true; }
       const kids = subagentsOf([...this.hub.terminals.values()], addr).map((k: any) => `${k.address}:${k.status}:${k.ended ?? ""}`).join(" ");
       if (kids !== (f.kids ?? "")) { f.kids = kids; changed = true; }

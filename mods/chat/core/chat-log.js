@@ -10,7 +10,7 @@
 // Prints the log's path on the agent's machine, or nothing. Args: kind, pid. The processes under pid come
 // from one read of /proc, else one ps (macOS) (GitHub #1013: a pgrep per process read every process each
 // time).
-import { codexQuestions } from "./asks.js";
+import { codexQuestions, words } from "./asks.js";
 
 // The native Cursor file must stay under this user's Cursor data root on the agent's machine.
 const CURSOR_FILE = String.raw`
@@ -916,7 +916,7 @@ export class Conversation {
       if (b?.type !== "tool_result") continue;
       // Its question got an answer: picked, written, or words from the chat (not dismissed).
       const q = this.questions.get(String(b.tool_use_id ?? ""));
-      if (q) q.closed = "answered";
+      if (q && !b.is_error) q.closed = "answered";
       const c = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? b.content.map((x) => x?.text ?? "").join("\n") : "";
       const m = /wrote in the chat instead: ([\s\S]*)$/.exec(c);
       if (m && m[1].trim()) said.push(m[1].trim());
@@ -1088,9 +1088,9 @@ export class Conversation {
           }
         } else if (b?.type === "tool_use") {
           if (b.name === "AskUserQuestion") {
-            const qs = Array.isArray(b.input?.questions) ? b.input.questions : [];
-            const text = qs.map((q) => q?.question).filter(Boolean).join("\n\n");
-            if (text) this.asked(String(b.id), { kind: "ask", id: `q${off}`, text });
+            const { questions } = words({ tool_name: b.name, tool_input: b.input });
+            const text = questions.map((q) => q.text).join("\n\n");
+            if (text) this.asked(String(b.id), { kind: "ask", id: `q${off}`, text, at: time(l.timestamp), claudeQuestions: questions });
             this.open.set(b.id, "Asking you something");
             this.doing = "Asking you something";
           } else {

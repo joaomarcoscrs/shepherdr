@@ -237,6 +237,7 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
 /** held until the agent is free (Ctrl+Enter, a long press on Send): not in the conversation yet */
 const isHeld = (m: Message) => !!m.waiting && m.waitsFor === 'turn' && !!m.cid
 const heldOut = (o: Outgoing) => o.state !== 'failed' && (o.hold || o.waitsFor === 'turn')
+const terminalQuestion = (q: Question | undefined) => q?.terminal && !q.choices.length
 
 /** the window's held messages (mods/chat queued()): a row each over the box, a clock, its words, "Queued · Sends when
  *  the agent is free", Send now, Edit (back in the box), × (taken back) */
@@ -247,6 +248,7 @@ function Held({ chatKey }: { chatKey: string }) {
   for (const m of msgs ?? []) if (isHeld(m)) rows.set(m.cid!, { cid: m.cid!, text: m.text ?? '', files: m.file ? [m.file.name] : [] })
   for (const o of outbox) if (o.chat === chatKey && heldOut(o) && !rows.has(o.cid)) rows.set(o.cid, { cid: o.cid, text: o.text, files: o.files.map((f) => f.name) })
   if (!rows.size) return null
+  const waitingForTerminal = msgs?.some((m) => terminalQuestion(m.question))
   const ghost = 'flex h-[22px] shrink-0 items-center rounded-[6px] px-2 text-[0.75rem] font-medium text-fg2 hover:bg-hover hover:text-fg phone:h-9'
   const take = (cid: string, then?: () => void) => void act({ type: 'held-drop', cid } as never).then(() => { removeOut(cid); then?.() }, () => { removeOut(cid); then?.() })
   return (
@@ -258,7 +260,8 @@ function Held({ chatKey }: { chatKey: string }) {
             <span className="truncate text-[0.78125rem] text-fg">{r.text || r.files.join(', ')}</span>
             <span className="truncate text-[0.75rem] text-fg3">{WORDS.queued}</span>
           </span>
-          <button type="button" className={ghost} onClick={() => void act({ type: 'held-now', cid: r.cid } as never).catch(() => undefined)}>{WORDS.sendNow}</button>
+          {waitingForTerminal ? null :
+            <button type="button" className={ghost} onClick={() => void act({ type: 'held-now', cid: r.cid } as never).catch(() => undefined)}>{WORDS.sendNow}</button>}
           <button type="button" className={ghost} onClick={() => take(r.cid, () => { const now = (getDraft(chatKey) ?? '').trim(); setDraft(chatKey, now ? `${r.text}\n\n${now}` : r.text); setUI({ focus: chatKey }) })}>Edit</button>
           <button type="button" aria-label="Remove" className="grid size-[22px] shrink-0 place-items-center rounded-[6px] text-fg3 hover:bg-hover hover:text-fg phone:size-9" onClick={() => take(r.cid)}><XIcon className="size-3" /></button>
         </div>
@@ -1378,6 +1381,7 @@ export function CardShell({ title, plan, icon, action, source, head, children }:
  *  the CLI asks in its terminal, which then shows) and "Dismiss" (or Esc on the card: closed without an answer, as Esc
  *  in the CLI's prompt; the agent hears it was declined and carries on). A CLI's start screen has no Dismiss. */
 function askHead(q: Question, chat: Chat) {
+  if (terminalQuestion(q)) return undefined
   if (q.login) return { who: q.by?.ref ?? (chat.cli === 'cursor' ? 'Cursor' : chat.cli === 'codex' ? 'Codex' : 'Claude'),
     links: q.by ? [{ label: 'Open chat', fn: () => goChat(q.to) }] : [] }
   const dismiss = q.press ? undefined : () => void act({ type: 'answer', chat: chat.key, question: q.id, dismiss: true } as never).catch(() => undefined)
@@ -1385,7 +1389,7 @@ function askHead(q: Question, chat: Chat) {
   // a task worker's, in its Assistant's chat: headed by its task, its own chat a link (no terminal link)
   if (q.by) return { who: q.by.ref, links: [{ label: 'Open chat', fn: () => goChat(q.by!.chat) }, ...last], dismiss }
   const terminal = () => void act({ type: 'answer', chat: chat.key, question: q.id, terminal: true } as never).then(() => openTerminal(chat.key), () => undefined)
-  return { who: chat.cli === 'codex' ? 'Codex' : chat.cli === 'cursor' ? 'Cursor' : 'Claude', links: [{ label: 'Answer in terminal', fn: terminal }, ...last], dismiss }
+  return { who: chat.cli === 'codex' ? 'Codex' : chat.cli === 'cursor' ? 'Cursor' : 'Claude', links: [{ label: WORDS.answerInTerminal, fn: terminal }, ...last], dismiss }
 }
 
 /** a questions card's "Chat about this": no answer; the agent hears the person wants to talk it over, and the box
@@ -1630,7 +1634,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
         {login.kind === 'terminal' && has('terminal') ? <button type="button" className="self-start text-accent hover:underline" onClick={() => openTerminal(q.to)}>Open session</button> : null}
       </div> : null}
       {q.screen ? <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs text-fg2">{q.press ? q.screen.split(/(https?:\/\/\S+)/).map((part, j) => j % 2 ? <a key={j} href={part} target="_blank" rel="noreferrer" className="text-accent">{part}</a> : part) : q.screen}</pre> : null}
-      {q.terminal && !sent && has('terminal') ? <button type="button" className="text-left text-accent" onClick={() => openTerminal(chat.key)}>{WORDS.openTerminal}</button> : null}
+      {q.terminal && !sent && has('terminal') ? <button type="button" className="text-left text-accent" onClick={() => openTerminal(q.to)}>{terminalQuestion(q) ? WORDS.answerInTerminal : WORDS.openTerminal}</button> : null}
       {q.evidence ? <Evidence e={q.evidence} open={!sent} /> : null}
       {q.plan ? <div data-plan className="max-h-96 overflow-auto"><Markdown text={q.plan} /></div> : null}
       {q.steps ? (
@@ -1705,7 +1709,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
       ) : null}
       {/* the message that answered it, as a reply's quote: a tap jumps to it */}
       {by ? <Quote q={by} chat={chat.key} from={from} you={false} loose label="Answered by" /> : null}
-      {sent || (q.terminal && !q.choices.length) ? null : (
+      {sent || terminalQuestion(q) ? null : (
         <>
           {immediate && !q.noNote ? (
             <button type="button" disabled={busy} className="min-h-11 text-left text-accent" onClick={() => setComposing(true)}>Add a note</button>
@@ -2901,6 +2905,7 @@ function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string
   // a card asks, or the agent asks in its terminal: words written here answer it
   // (Cursor's chat bridge: words wait until it is answered instead, SHEP-17)
   if (chat?.messages.some((m) => m.question?.login && m.question.choices.length && m.question.sent === undefined && !m.question.closed)) return 'Confirm or cancel sign-in above'
+  if (chat?.messages.some((m) => terminalQuestion(m.question))) return WORDS.waitsForAnswer
   if (chat?.blocked !== undefined || chat?.messages.some((m) => m.question && m.question.sent === undefined && !m.question.closed)) return chat?.cli === 'cursor' ? WORDS.waitsForAnswer : WORDS.replyInstead
   if (chatKey.startsWith('p:')) return 'Message the Assistant'
   const task = taskChatId(chatKey)
