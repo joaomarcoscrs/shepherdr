@@ -64,7 +64,8 @@ export class AgentWatch {
   async press(id: string, choice: number): Promise<string | null> {
     const addr = [...this.own.keys(), ...Object.keys(this.o.windowCards() ?? {})].find((a) => this.cardsOf(a).some((c) => c.id === id));
     const card = addr ? this.cardsOf(addr).find((c) => c.id === id) : null;
-    if (!card || card.state !== "open" || nativeCursorTerminal(this.hub.terminals.get(card.addr))) return SCREEN.gone;
+    if (!card || card.state !== "open" || !Number.isInteger(choice) || !card.choices[choice]
+      || nativeCursorTerminal(this.hub.terminals.get(card.addr))) return SCREEN.gone;
     if (!card.window) return this.screens.press(card, choice);
     const r = await this.hc(["read", card.addr]);
     const s = r.code === 0 ? readScreen(r.stdout, Infinity) : null;

@@ -1324,8 +1324,9 @@ done; true`, "x", this.askDir, addr]);
     }
     let path = await findChatLog((script, args) => this.runThere(script, args), t, kind);
     if (this.addr !== addr || this.swapping) return;
-    // Not in its session yet (no report, no turn): perhaps on its own start screen, which
-    // shows as a card under an empty chat.
+    // Not in its session yet. A reported startup prompt can show its card without opening
+    // the composer, which could otherwise send to the terminal before the card is confirmed.
+    const reportedStartWithoutLog = !path && Boolean(t.status);
     if (!path && !format && starting(t)) path = "pending";
     if ((!path || path === "pending") && this.kind === "codex" && this.path) {
       this.path = null;
@@ -1333,6 +1334,7 @@ done; true`, "x", this.askDir, addr]);
       this.set("finding", cx);
     }
     if (path === "pending") {
+      if (reportedStartWithoutLog) return;
       // A Claude Code that hasn't written its first line yet has no file: an empty chat.
       if (this.phase === "finding") { this.kind = kind; this.conv = new Conversation(kind); this.start = 0; this.set("ready", cx); }
       return;
@@ -4738,10 +4740,15 @@ done; true`, "x", this.askDir, addr]);
         : this.button("chat-close", "Close chat", null, "secondary", t, () => this.closeSelf())]));
     if (this.phase === "ended" && !this.swapping) return root.child(this.notice(t, WORDS.agentEnded, null, [
       this.button("chat-close", "Close chat", null, "secondary", t, () => this.closeSelf())]));
-    const open = this.button("chat-open-terminal", WORDS.openTerminal,"mods/workspace-chrome/terminal.svg", "primary", t, () => this.toTerminal());
-    if (this.phase === "unsupported") return root.child(this.notice(t, WORDS.unsupported, WORDS.unsupportedBody, [open]));
-    if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
-    if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
+    // Startup prompts can wait on the terminal before there is a conversation to open.
+    const startupCard = !this.swapping && ["finding", "none"].includes(this.phase) && this.addr
+      && !this.nativeCursor() && openCard(this.addr);
+    if (!startupCard) {
+      const open = this.button("chat-open-terminal", WORDS.openTerminal,"mods/workspace-chrome/terminal.svg", "primary", t, () => this.toTerminal());
+      if (this.phase === "unsupported") return root.child(this.notice(t, WORDS.unsupported, WORDS.unsupportedBody, [open]));
+      if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
+      if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
+    }
 
     this.sizeBox();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
