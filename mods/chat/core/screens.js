@@ -5,7 +5,7 @@
 // No hook reports these, so the screen is read: two matching reads a poll apart put a card up, and one press on a
 // choice presses it in the terminal, only if the screen still shows what the card was drawn from. A screen with
 // nothing to choose makes no card (it may be a slow start), unless a card came before and this one holds a link (a
-// sign-in). An agent that reports a status (its session started) or took a turn never gets one.
+// sign-in). A CLI that already reports a status needs a recognizable startup prompt. A turn ends the startup watch.
 // A card: { id, addr, cli, words, choices: [{ label, description? }], at (the cursor's choice), all (screenText),
 // seen (sameScreen), state: "open" | "answered" | "closed", how, opened, changed }.
 
@@ -16,6 +16,7 @@ const TICK = /^[✔✓]\s+/u;
 const NUMBER = /^\d{1,2}[.)]\s+/;
 const ENTER = /press enter|enter to continue/i;
 const MOST_WORDS = 8;
+const UPDATE = /^\s*Update available\b/i;
 // A frame of the usual Braille spinner or Claude Code's, starting a line, in a box or not.
 const SPINNER = /^([\s│┃]*)[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✢✳✶✻✽](?=\s|$)/u;
 
@@ -62,7 +63,7 @@ function wordsAbove(lines, end, most) {
   const words = [];
   for (let at = end - 1, blanks = 0; at >= 0 && words.filter(Boolean).length < most; at--) {
     if (!lines[at]) { if (++blanks > 1 && words.length) break; continue; }
-    if (!wordy(lines[at])) { if (words.length) break; blanks = 0; continue; }
+    if (!wordy(lines[at]) && !UPDATE.test(lines[at])) { if (words.length) break; blanks = 0; continue; }
     if (blanks && words.length) words.unshift("");
     blanks = 0;
     words.unshift(lines[at].trim());
@@ -94,7 +95,13 @@ export function readScreen(text, width = Infinity) {
   const lines = cleaned(text), line = cursorLine(lines);
   if (line >= 0) {
     const menu = menuAt(lines, line);
-    return { words: withLinks(wordsAbove(lines, menu.top, MOST_WORDS), lines.slice(0, menu.top), width),
+    // A workspace path can be mostly digits or punctuation. Keep it as part of Claude's prompt.
+    const header = lines.slice(Math.max(0, menu.top - 16), menu.top);
+    const workspace = header.findLastIndex((l) => /^\s*Accessing workspace:\s*$/i.test(l));
+    const words = workspace >= 0 && trustChoices(menu.options)
+      ? header.slice(workspace).map((l) => l.trim()).join("\n").trim()
+      : wordsAbove(lines, menu.top, MOST_WORDS);
+    return { words: withLinks(words, lines.slice(0, menu.top), width),
       choices: menu.options.map(({ label, description }) => ({ label, ...(description ? { description } : {}) })), at: menu.current };
   }
   let enter = -1;
@@ -127,11 +134,26 @@ export function cliOf(k) {
   return /^claude/.test(a) ? "claude" : /^codex/.test(a) ? "codex" : null;
 }
 
-// Still before its session: live, no status reported, no turn taken. (hc ls's `status` is the report's state word,
-// or null.)
+const statusOf = (k) => typeof k?.status === "string" ? k.status : k?.status?.state;
+
+// Eligible for a startup screen read. hc ls only carries the state word, while hc get can identify a trust report.
 export function starting(k) {
-  const st = typeof k?.status === "string" ? k.status : k?.status?.state ?? null;
-  return Boolean(k) && k.state === "live" && !st && !(k.turn > 0) && Boolean(cliOf(k));
+  const cli = cliOf(k), st = statusOf(k);
+  return k?.state === "live" && !(k.turn > 0) && Boolean(cli) && (!st
+    || (cli === "claude" && st === "blocked" && (typeof k.status === "string" || k.status.msg === "trust this folder"))
+    || (cli === "codex" && st === "idle"));
+}
+
+function trustChoices(choices) {
+  return choices.length === 2 && choices.some(({ label }) => /^yes, (?:i trust this folder|proceed)$/i.test(label))
+    && choices.some(({ label }) => /^no, exit$/i.test(label));
+}
+
+function reportedPrompt(k, { words, choices }) {
+  return cliOf(k) === "claude"
+    ? trustChoices(choices) && /trust (?:this folder|the files in this folder)|^Accessing workspace:/im.test(words)
+    : words.split("\n").some((line) => UPDATE.test(line)) && choices.length === 3
+      && /^update now\b/i.test(choices[0].label) && /^skip$/i.test(choices[1].label) && /^skip until next version$/i.test(choices[2].label);
 }
 
 // The words a start screen's card says: its title, how a press went, how it closed.
@@ -169,7 +191,7 @@ export class ScreenWatch {
     const was = this.open(addr);
     if (!starting(k)) {
       this.last.delete(addr);
-      // Its session started (it reports, or took a turn), or it ended: the card's wait is over.
+      // Its session started or it ended: the card's wait is over.
       if (was) this.close(was, k?.state === "live" ? SCREEN.inTerminal : SCREEN.stopped);
       return;
     }
@@ -177,7 +199,12 @@ export class ScreenWatch {
     this.looking.add(addr);
     try {
       // The live list doesn't say when it started or how wide it is: hc get does.
-      if (k.created_ms === undefined) { try { k = { ...JSON.parse((await this.io.hc(["get", addr, "--json"])).stdout || "{}"), ...k }; } catch {} }
+      if (k.created_ms === undefined) { try { k = { ...k, ...JSON.parse((await this.io.hc(["get", addr, "--json"])).stdout || "{}") }; } catch {} }
+      if (!starting(k)) {
+        this.last.delete(addr);
+        if (was) this.close(was, k.state === "live" ? SCREEN.inTerminal : SCREEN.stopped);
+        return;
+      }
       if (k.created_ms && now - k.created_ms < FIRST_LOOK) return;
       const r = await this.io.hc(["read", addr]);
       if (r.code !== 0) return;
@@ -187,6 +214,10 @@ export class ScreenWatch {
       const before = this.last.get(addr);
       this.last.set(addr, { seen, shown });
       if (before?.seen !== seen) return; // still moving
+      if (statusOf(k) && !reportedPrompt(k, { words, choices })) {
+        if (was) this.close(was, SCREEN.inTerminal);
+        return;
+      }
       const cards = this.io.cards(addr), last = cards.at(-1);
       const open = last?.state === "open" && last.seen === seen ? last : null;
       // The same screen with a new code or number on it: a new card, so a press on the old one can't reach words it
@@ -212,7 +243,7 @@ export class ScreenWatch {
   async press(card, choice) {
     if (this.pressing.has(card.addr)) return null;
     const now = this.open(card.addr);
-    if (!now || now.id !== card.id) return SCREEN.gone;
+    if (!now || now.id !== card.id || !Number.isInteger(choice) || !now.choices[choice]) return SCREEN.gone;
     this.pressing.add(card.addr);
     try {
       const r = await this.io.hc(["read", card.addr]);
