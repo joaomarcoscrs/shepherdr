@@ -26,8 +26,10 @@ function resumeRecord(t) {
 // replacement shell can already be running before the scheduler updates the label.
 export function recoveryFailed(t) {
   const rec = resumeRecord(t);
-  return t?.state === "live" && rec?.failed === true && Number.isSafeInteger(t.pid)
-    && rec.pid === t.pid && !reportedKind(t) && (!t.foreground || t.foreground.pid === t.pid);
+  if (t?.state !== "live" || rec?.failed !== true || !Number.isSafeInteger(t.pid) || rec.pid !== t.pid) return false;
+  const fg = t.foreground;
+  // A shell can still carry its previous program's status report (#1022).
+  return fg ? fg.pid === t.pid && !reportedKind({ foreground: fg }) : !reportedKind(t);
 }
 
 // Provider recognition also covers a native worker still starting, so it can never get an ACP composer.

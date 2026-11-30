@@ -8,6 +8,7 @@ test("a failed recovery only belongs to the shell it tried to start in", () => {
   const t = { state: "live", pid: 34, foreground: { name: "zsh", pid: 34 },
     labels: { "herdr.resume": JSON.stringify({ pid: 34, how: "resume", failed: true }) } };
   expect(recoveryFailed(t)).toBe(true);
+  expect(recoveryFailed({ ...t, status: { app: "claude-code", state: "working" } })).toBe(true);
   expect(recoveryFailed({ ...t, pid: 35 })).toBe(false);
   expect(recoveryFailed({ ...t, foreground: { name: "claude", pid: 34 } })).toBe(false);
   expect(recoveryFailed({ ...t, foreground: { name: "node", pid: 35 } })).toBe(false);
