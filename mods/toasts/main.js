@@ -133,7 +133,10 @@ export default class Toasts extends View {
   open(n) {
     const g = n.go;
     const s = g?.tab ? spaces().find((x) => (x.tabs ?? []).some((t) => t.id === g.tab)) : null;
-    if (s) {
+    // Comando's alert route also selects the chat in its center stack.
+    if (n.terminal && g && shared("layout") === "comando") {
+      run(`tabs-tasks.alert-${String(n.terminal).replace(/\//g, "~")}`, {});
+    } else if (s) {
       if (!s.active) run("space.select", { id: s.id });
       run("tab.select", { id: g.tab });
       if (g.pane && panes().some((p) => p.pane === g.pane)) run("pane.focus", { pane: g.pane });

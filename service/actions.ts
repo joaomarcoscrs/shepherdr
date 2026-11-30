@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf, nativeCursorTerminal } from "../core/chat-reader.js";
+import { pendingClaudeQuestion } from "../core/asks.js";
 import { WORDS } from "../core/chat-view.js";
 import { settle } from "../core/pending.js";
 import * as AGa from "../core/agents.js";
@@ -44,6 +45,12 @@ function terminalOnly(hub: Hub, compat: Compat, addr: string) {
   return nativeCursorTerminal(hub.terminals.get(addr)) || compat.reader?.(addr)?.format === "cursor-native";
 }
 
+function waitingOnClaudeQuestion(compat: Compat, addr: string, t: any) {
+  if (t?.state !== "live" || t.status?.state !== "blocked" || t.status.kind === "auth" || compat.asks?.of(addr).length) return false;
+  const reader = compat.reader?.(addr);
+  return reader?.kind === "claude" && !reader.pinned && pendingClaudeQuestion(reader.conv?.items, t.status.state);
+}
+
 /** One page's message to its agent, its files' paths after its words. -> { ok, at } once it is in the agent's terminal
  *  (Claude Code's box clear: core/send.js settleBox), or { waiting } held for the agent's turn; else it throws. */
 async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
@@ -53,7 +60,9 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
   const t = hub.terminals.get(a);
   if (!t || t.state !== "live") throw new Error("That agent isn't running.");
   if (terminalOnly(hub, compat, a)) throw new Error(WORDS.cursorTerminal);
-  const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (hub.terminals.get(a) as any)?.status?.state ?? null };
+  const terminal = () => hub.terminals.get(a);
+  const waiting = () => waitingOnClaudeQuestion(compat, a, terminal());
+  const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => terminal()?.status?.state ?? null };
   // files sent with it: their paths after the words, as the window's chat sends them (copied first to another machine)
   const sent: string[] = Array.isArray(b.attachments) ? b.attachments : [];
   // never some of them quietly
@@ -73,7 +82,8 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
   // held on purpose (Ctrl+Enter, a long press): it goes once the agent stops working
   const st = (hub.terminals.get(a) as any)?.status?.state;
   // Cursor's chat bridge asking: words never answer or reject its permission (SHEP-17), so they wait for it too
-  if ((b.hold && (st === "working" || st === "blocked")) || (kindOf(t) === "cursor" && st === "blocked")) {
+  if ((b.hold && (st === "working" || st === "blocked")) || (kindOf(t) === "cursor" && st === "blocked")
+      || waiting()) {
     const cid = typeof b.cid === "string" ? b.cid.slice(0, 80) : undefined;
     // once it goes: the chat knows it again by its words (its id and files), so the page sees it went in
     const note = () => { if (cid) compat.noteSend?.(a, { cid, text, files: sent, at: Date.now() }); };
@@ -85,7 +95,7 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
   const at = Date.now();
   // what it was, so the chat knows it again while it waits in the CLI's queue
   if (typeof b.cid === "string") compat.noteSend?.(a, { cid: b.cid.slice(0, 80), text, files: sent, at });
-  const r: any = await sendBody(io, a, kindOf(t) ?? "", body, again);
+  const r: any = await sendBody(io, a, kindOf(t) ?? "", body, again, () => !waiting());
   // (stuck: it stayed in Claude Code's box; sent again with this id it gets only its Enter: send-once.ts)
   if (r.code !== 0) throw Object.assign(new Error(refusal(r).message), { stuck: !!r.stuck });
   return { ok: true, at };
@@ -101,17 +111,20 @@ function drain() {
     busy = true;
     try {
       for (const m of [...held]) {
-        const st = (m.hub.terminals.get(m.addr) as any)?.status?.state;
-        const alive = m.hub.terminals.get(m.addr)?.state === "live";
+        const terminal = () => m.hub.terminals.get(m.addr);
+        const st = terminal()?.status?.state;
+        const alive = terminal()?.state === "live";
+        const waiting = () => waitingOnClaudeQuestion(m.compat, m.addr, terminal());
         const native = terminalOnly(m.hub, m.compat, m.addr);
-        if (alive && !native && !m.now && (st === "working" || st === "blocked")) continue;
+        if (alive && !native && ((!m.now && (st === "working" || st === "blocked"))
+          || waiting())) continue;
         const i = held.indexOf(m);
         if (i < 0) continue;
         held.splice(i, 1);
         // one that can't go now is told to its page (Chat.failed: Not sent, with Retry), never dropped quietly
         if (alive && !native) m.note?.();
         const r: any = alive && !native
-          ? await sendBody({ hc: asPerson(m.hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (m.hub.terminals.get(m.addr) as any)?.status?.state ?? null }, m.addr, m.kind, m.body).catch((e: Error) => ({ code: 1, stderr: e.message }))
+          ? await sendBody({ hc: asPerson(m.hub), sleep: (ms: number) => Bun.sleep(ms), status: () => terminal()?.status?.state ?? null }, m.addr, m.kind, m.body, false, () => !waiting()).catch((e: Error) => ({ code: 1, stderr: e.message }))
           : { code: 1, stderr: native ? WORDS.cursorTerminal : "That agent isn't running." };
         if (r.code !== 0 && m.cid) noteFailed(m.addr, m.cid, refusal(r).message, !!r.stuck);
       }

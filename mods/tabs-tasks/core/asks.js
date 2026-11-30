@@ -215,6 +215,22 @@ export function howAnswered(ask, text, where) {
   return plan ? `Sent back to planning ${where}` : `Denied ${where}`;
 }
 
+// Claude can keep asking in its terminal after its PermissionRequest hook stops waiting.
+export function pendingClaudeQuestion(items, status) {
+  if (status !== "blocked") return null;
+  // A later turn or tool can be the reason Claude is blocked now.
+  const item = items?.findLast((x) => ["ask", "user", "tools"].includes(x.kind));
+  return item?.kind === "ask" && !item.closed && item.claudeQuestions?.some((q) => q.options.length) ? item : null;
+}
+
+export function claudeQuestionPreview(item) {
+  return item.claudeQuestions.map((q) => [
+    ...(q.header ? [q.header] : []),
+    q.text,
+    ...q.options.map((o, i) => [`${i + 1}. ${o.label}`, o.description, o.preview].filter(Boolean).join("\n")),
+  ].join("\n\n")).join("\n\n");
+}
+
 // ---- Codex's own questions (request_user_input) ----------------------------------------------
 // Codex gives no hook for its question tool (its PermissionRequest hook is for approvals only), so its card answers on
 // its screen, as a person would (SHEP-91): each question in turn, a number key picks a choice (and goes on to the next;

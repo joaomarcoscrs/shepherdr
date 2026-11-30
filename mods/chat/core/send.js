@@ -181,11 +181,11 @@ export const reactionLine = (emoji, text, on = true) => `<hc from="person" ${on 
 
 // Sends the body. kind: "claude", "codex" or another CLI. -> hc's result (code 0: it's in the agent's terminal).
 // again: its last send stayed in Claude Code's box (sendTyped).
-export async function sendBody(io, addr, kind, body, again = false) {
+export async function sendBody(io, addr, kind, body, again = false, mayReplyInstead = () => true) {
   let r = await sendTyped(io, addr, kind, body, SETTLE, again);
   // Not Cursor's chat bridge: Esc would reject the permission it waits on (SHEP-17). Its words wait for the answer
   // instead (service/actions.ts holds them; the window's chat queues them).
-  if (r.code !== 0 && refusal(r).kind === "blocked" && (kind === "claude" || kind === "codex")) r = await replyInstead(io, addr, body);
+  if (r.code !== 0 && refusal(r).kind === "blocked" && (kind === "claude" || kind === "codex") && mayReplyInstead()) r = await replyInstead(io, addr, body);
   if (r.code === 0 && kind === "claude") await steerNow(io, addr);
   return r;
 }

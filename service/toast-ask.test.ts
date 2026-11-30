@@ -168,6 +168,17 @@ describe("a permission's toast", () => {
     expect(answers()).toEqual([]);
   });
 
+  test("a Claude question toast in Comando uses chat navigation for the original Assistant", async () => {
+    shared.set("layout", "comando");
+    files.set(REQ, JSON.stringify({ tool_name: "AskUserQuestion", tool_input: {
+      questions: [{ question: "Which screenshots?", options: ["Both", "After only", "Skip"] }],
+    } }));
+    await show(askToastN());
+    press("toast-open-n1");
+    expect(runs).toEqual([["tabs-tasks.alert-t7", {}]]);
+    expect(answers()).toEqual([]);
+  });
+
   test("too long, a plan, another machine's: Review opens its card, nothing answered", async () => {
     files.set(REQ, bashReq("x".repeat(400)));
     await show(askToastN());
